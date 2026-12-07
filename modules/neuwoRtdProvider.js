@@ -62,7 +62,6 @@ const MOVED_SETTINGS = [
   "enrichmentShareSettings",
 ];
 
-// Maximum number of API requests to keep. Oldest entries are evicted when exceeded.
 const MAX_CACHE_ENTRIES = 10;
 let answerRequests = {};
 let groupByUrl = {};
@@ -113,7 +112,8 @@ function init(moduleConfig, userConsent) {
   if (apiUrl) {
     lastApiUrl = apiUrl;
     if (!answerRequests[apiUrl]) {
-      storeRequest(apiUrl, pageSnippetAnswer(params.websiteToAnalyseUrl || referer.page) || callNeuwoApi(apiUrl));
+      const snippetAnswer = pageSnippetAnswer(params.websiteToAnalyseUrl || referer.page);
+      storeRequest(apiUrl, snippetAnswer || callNeuwoApi(apiUrl), snippetAnswer ? "Neuwo page snippet" : "Neuwo API request");
     }
   }
   return true;
@@ -121,7 +121,7 @@ function init(moduleConfig, userConsent) {
 
 /**
  * Waits for the Neuwo API answer for the page and, in the enriched group, merges its `ortb2` into the bid request.
- * Waits on the stored request for the URL when there is one, so the same URL is never requested twice at once.
+ * Waits on the stored request for the URL when there is one, and starts a request otherwise.
  *
  * @param {Object} reqBidsConfigObj The bid request configuration object.
  * @param {function} callback The callback function to continue the auction.
@@ -334,7 +334,7 @@ function requestAnswer(apiUrl, enableCache = true) {
   return request;
 }
 
-function storeRequest(apiUrl, pendingAnswer) {
+function storeRequest(apiUrl, pendingAnswer, source = "Neuwo API request") {
   // Object.keys() preserves string insertion order in modern JS engines.
   const keys = Object.keys(answerRequests);
   if (keys.length >= MAX_CACHE_ENTRIES) {
@@ -342,7 +342,7 @@ function storeRequest(apiUrl, pendingAnswer) {
   }
   const request = pendingAnswer
     .catch((ex) => {
-      logError(MODULE_NAME, "storeRequest():", "No answer from the Neuwo API:", ex);
+      logError(MODULE_NAME, "storeRequest():", "No answer from the " + source + ":", ex);
       return null;
     })
     .then((answer) => {
@@ -361,6 +361,18 @@ function storeRequest(apiUrl, pendingAnswer) {
 function pageSnippetAnswer(pageUrl) {
   const snippet = window.neuwoRtd;
   if (!isPlainObject(snippet) || !("data" in snippet)) {
+    return null;
+  }
+  if (snippet.version !== MODULE_VERSION) {
+    logWarn(
+      MODULE_NAME,
+      "init():",
+      "The Neuwo page snippet is outdated (" +
+        (snippet.version ? "version " + snippet.version : "it has no version") +
+        "). Replace it with the " +
+        MODULE_VERSION +
+        " snippet. Ignoring it and requesting the answer instead."
+    );
     return null;
   }
   if (!samePage(snippet.url, pageUrl)) {
