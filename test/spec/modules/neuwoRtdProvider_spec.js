@@ -1347,6 +1347,44 @@ describe("neuwoRtdModule", function () {
         });
       });
 
+      [
+        { name: "a 3.x snippet", legacy: { group: "enriched" }, found: /no version/ },
+        { name: "another version", legacy: { version: "3.9.0", url: PAGE_URL }, found: /3\.9\.0/ },
+      ].forEach(({ name, legacy, found }) => {
+        it(`should warn once, not adopt it and make its own request for ${name}`, async function () {
+          window.neuwoRtd = { ...legacy, data: Promise.resolve({ ortb2: enrichedOrtb2() }) };
+          const conf = snippetConfig();
+
+          neuwo.neuwoRtdModule.init(conf);
+
+          expect(server.requests.length, "init should call the Neuwo API").to.equal(1);
+          expect(logWarnStub.callCount, "should warn once").to.equal(1);
+          expect(logWarnStub.firstCall.args.join(" ")).to.match(/page snippet is outdated/).and.to.match(found);
+          expect(logWarnStub.firstCall.args.join(" ")).to.match(/4\.0\.0/);
+          const { bidsConfig } = auction(conf);
+          expect(server.requests.length, "the auction should wait for init's request").to.equal(1);
+          respondOk(server.requests[0]);
+          await flushPromises();
+          expect(bidsConfig.ortb2Fragments.global).to.deep.equal(enrichedOrtb2());
+        });
+      });
+
+      it("should adopt a 4.0.0 snippet whose data is null as no answer and ask again at the first auction", async function () {
+        window.neuwoRtd = { url: PAGE_URL, version: "4.0.0", data: null };
+        const conf = snippetConfig();
+
+        neuwo.neuwoRtdModule.init(conf);
+        await snippetAnswered();
+        expect(server.requests.length, "init should not call the Neuwo API").to.equal(0);
+        expect(logWarnStub.called, "should not warn").to.be.false;
+
+        const { bidsConfig } = auction(conf);
+        expect(server.requests.length, "the auction should ask").to.equal(1);
+        respondOk(server.requests[0]);
+        await flushPromises();
+        expect(bidsConfig.ortb2Fragments.global).to.deep.equal(enrichedOrtb2());
+      });
+
       it("should serve only the first auction from the snippet's answer when enableCache is false", async function () {
         window.neuwoRtd = pageSnippet(PAGE_URL, snippetResponse(200, okBody()));
         const conf = snippetConfig({ enableCache: false });
