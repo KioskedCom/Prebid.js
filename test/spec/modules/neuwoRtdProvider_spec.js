@@ -25,6 +25,24 @@ const ANSWER_HEADERS = {
   "Access-Control-Allow-Origin": "*",
 };
 
+const NEUWO_PAGE_SNIPPET = `(function (u, t) {
+  var w = window, p = w.location.href;
+  if (w.neuwoRtd) return;
+  try { p = w.top.location.href; } catch (e) {}
+  var o = { url: p, version: "4.0.0", data: null };
+  try {
+    var s = w.AbortSignal && AbortSignal.timeout ? { signal: AbortSignal.timeout(3000) } : {};
+    o.data = fetch(u + "?token=" + encodeURIComponent(t) + "&url=" + encodeURIComponent(p), s)
+      .then(function (r) { return r.json(); })
+      .catch(function () { return null; });
+  } catch (e) {}
+  w.neuwoRtd = o;
+})("https://ctx.neuwo.ai/api/aitopics/edge/v2/iab", "<TOKEN>");`;
+
+const SNIPPET_API_URL = "https://ctx.neuwo.ai/api/aitopics/edge/v2/iab";
+
+const UNPARSEABLE_API_URL = "https://[";
+
 function config(extraParams = {}) {
   return {
     params: {
@@ -106,7 +124,57 @@ function groupOf() {
   return neuwo.getTargetingData(["div-1"])["div-1"]?.neuwo_rtd_group;
 }
 
+function apiCallCount(logInfoStub) {
+  return logInfoStub.getCalls().filter((call) => call.args[2] === "Calling Neuwo API Endpoint:").length;
+}
+
+function snippetResponse(status, body) {
+  return new Response(typeof body === "string" ? body : JSON.stringify(body), { status, headers: ANSWER_HEADERS });
+}
+
+function snippetWindow(href, extra = {}) {
+  const win = {
+    location: { href },
+    fetch: sinon.stub().resolves(snippetResponse(200, okBody())),
+    AbortSignal: { timeout: sinon.stub().returns(new AbortController().signal) },
+  };
+  win.top = win;
+  return Object.assign(win, extra);
+}
+
+function runPageSnippet(win) {
+  // eslint-disable-next-line no-new-func
+  new Function("window", "fetch", "AbortSignal", NEUWO_PAGE_SNIPPET.replace("<TOKEN>", NEUWO_API_TOKEN))(
+    win,
+    win.fetch,
+    win.AbortSignal
+  );
+}
+
+function pageSnippet(href, response) {
+  const win = snippetWindow(href, { fetch: sinon.stub().resolves(response) });
+  runPageSnippet(win);
+  return win.neuwoRtd;
+}
+
 const flushPromises = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+async function snippetAnswered() {
+  await Promise.resolve(window.neuwoRtd.data).catch(() => null);
+  await flushPromises();
+}
+
+async function unhandledRejectionsDuring(run) {
+  const listener = sinon.spy();
+  window.addEventListener("unhandledrejection", listener);
+  try {
+    await run();
+    await flushPromises();
+  } finally {
+    window.removeEventListener("unhandledrejection", listener);
+  }
+  return listener.getCalls().map((call) => call.args[0].reason);
+}
 
 describe("neuwoRtdModule", function () {
   beforeEach(function () {
@@ -352,6 +420,51 @@ describe("neuwoRtdModule", function () {
 
         auction(conf);
         expect(server.requests.length, "the next auction should request again").to.equal(2);
+      });
+
+      it("should serve only the first auction from init when enableCache is false", async function () {
+        const conf = pageConfig("early", { enableCache: false });
+        neuwo.neuwoRtdModule.init(conf);
+        respondOk(server.requests[0]);
+        await flushPromises();
+
+        const { bidsConfig } = auction(conf);
+        await flushPromises();
+        expect(server.requests.length, "the first auction should use the request from init").to.equal(1);
+        expect(bidsConfig.ortb2Fragments.global).to.deep.equal(enrichedOrtb2());
+
+        auction(conf);
+        expect(server.requests.length, "the second auction should request again").to.equal(2);
+      });
+
+      it("should not request again when init runs again for the same page", function () {
+        const conf = pageConfig("early");
+
+        neuwo.neuwoRtdModule.init(conf);
+        neuwo.neuwoRtdModule.init(conf);
+
+        expect(server.requests.length, "the second init should share the request").to.equal(1);
+      });
+
+      it("should leave no rejected request behind when the request from init throws", async function () {
+        const logWarnStub = sinon.stub(utils, "logWarn");
+        const logInfoStub = sinon.stub(utils, "logInfo");
+
+        try {
+          const conf = config({ neuwoApiUrl: UNPARSEABLE_API_URL, websiteToAnalyseUrl: PAGE_URL });
+          const unhandled = await unhandledRejectionsDuring(() => neuwo.neuwoRtdModule.init(conf));
+          expect(unhandled, "should leave no unhandled rejection").to.deep.equal([]);
+
+          const { bidsConfig, callback } = auction(conf);
+          await flushPromises();
+
+          expect(apiCallCount(logInfoStub), "the auction should request again").to.equal(2);
+          expect(bidsConfig.ortb2Fragments.global, "should write nothing").to.deep.equal({});
+          expect(callback.calledOnce, "should continue the auction once").to.be.true;
+        } finally {
+          logWarnStub.restore();
+          logInfoStub.restore();
+        }
       });
     });
   });
@@ -694,6 +807,66 @@ describe("neuwoRtdModule", function () {
       expect(server.requests.length, "the next call should request again").to.equal(2);
     });
 
+    it("should treat a timeout as no answer and request again on the next call", async function () {
+      const conf = pageConfig("timeout");
+      const clock = sinon.useFakeTimers();
+      server.autoTimeout = true;
+      let timedOut;
+
+      try {
+        timedOut = auction(conf);
+        clock.tick(3000);
+      } finally {
+        clock.restore();
+        server.autoTimeout = false;
+      }
+      await flushPromises();
+
+      expect(server.requests[0].fetch.request.signal.aborted, "the request should time out").to.be.true;
+      expect(timedOut.bidsConfig.ortb2Fragments.global, "should write nothing").to.deep.equal({});
+      expect(timedOut.callback.calledOnce, "should continue the auction once").to.be.true;
+      auction(conf);
+      expect(server.requests.length, "the next call should request again").to.equal(2);
+    });
+
+    it("should treat a request that throws as no answer and request again on the next call", async function () {
+      const logInfoStub = sinon.stub(utils, "logInfo");
+
+      try {
+        const conf = config({ neuwoApiUrl: UNPARSEABLE_API_URL, websiteToAnalyseUrl: PAGE_URL });
+        const { bidsConfig, callback } = auction(conf);
+        await flushPromises();
+
+        expect(bidsConfig.ortb2Fragments.global, "should write nothing").to.deep.equal({});
+        expect(callback.calledOnce, "should continue the auction once").to.be.true;
+        auction(conf);
+        expect(apiCallCount(logInfoStub), "the next call should request again").to.equal(2);
+      } finally {
+        logInfoStub.restore();
+      }
+    });
+
+    [
+      { name: "fails", answer: (request) => request.error() },
+      { name: "answers 404", answer: (request) => respondNotReady(request, "enriched") },
+    ].forEach(({ name, answer }) => {
+      it(`should call back every auction waiting on a request that ${name} and request again`, async function () {
+        const conf = pageConfig("shared-no-answer");
+        const auctions = [auction(conf), auction(conf)];
+        expect(server.requests.length, "both auctions should share the request").to.equal(1);
+
+        answer(server.requests[0]);
+        await flushPromises();
+
+        auctions.forEach(({ bidsConfig, callback }) => {
+          expect(bidsConfig.ortb2Fragments.global, "should write nothing").to.deep.equal({});
+          expect(callback.calledOnce, "should continue each auction once").to.be.true;
+        });
+        auction(conf);
+        expect(server.requests.length, "the next call should request again").to.equal(2);
+      });
+    });
+
     [
       { name: "a server error", status: 500, body: "Internal Server Error" },
       { name: "a body that is not JSON", status: 200, body: "{ not json" },
@@ -927,6 +1100,295 @@ describe("neuwoRtdModule", function () {
 
       expect(bidsConfig.ortb2Fragments.global, "should still enrich").to.deep.equal(enrichedOrtb2());
       expect(JSON.stringify(bidsConfig), "should not contain the group key").to.not.include("neuwo_rtd_group");
+    });
+  });
+
+  describe("page snippet", function () {
+    afterEach(function () {
+      delete window.neuwoRtd;
+    });
+
+    describe("the snippet", function () {
+      it("should store the page, the version and a data promise in window.neuwoRtd", function () {
+        const win = snippetWindow(PAGE_URL);
+
+        runPageSnippet(win);
+
+        expect(Object.keys(win.neuwoRtd)).to.deep.equal(["url", "version", "data"]);
+        expect(win.neuwoRtd.url).to.equal(PAGE_URL);
+        expect(win.neuwoRtd.version).to.equal("4.0.0");
+        expect(win.neuwoRtd.data).to.be.an.instanceof(Promise);
+      });
+
+      it("should ask the endpoint about the page with the token and a 3-second timeout", function () {
+        const win = snippetWindow(PAGE_URL);
+
+        runPageSnippet(win);
+
+        expect(win.AbortSignal.timeout.calledOnceWithExactly(3000), "should time out after 3 seconds").to.be.true;
+        expect(win.fetch.calledOnce, "should fetch once").to.be.true;
+        expect(win.fetch.firstCall.args[0]).to.equal(
+          SNIPPET_API_URL + "?token=token-a&url=" + encodeURIComponent(PAGE_URL)
+        );
+        expect(win.fetch.firstCall.args[1].signal).to.equal(win.AbortSignal.timeout.firstCall.returnValue);
+      });
+
+      [
+        { name: "a 200", status: 200, body: okBody("baseline") },
+        { name: "a 404", status: 404, body: notReadyBody("baseline") },
+      ].forEach(({ name, status, body }) => {
+        it(`should resolve data to the parsed body of ${name}`, async function () {
+          const win = snippetWindow(PAGE_URL, { fetch: sinon.stub().resolves(snippetResponse(status, body)) });
+
+          runPageSnippet(win);
+
+          expect(await win.neuwoRtd.data).to.deep.equal(body);
+        });
+      });
+
+      [
+        { name: "the fetch rejects", fetch: () => sinon.stub().rejects(new TypeError("Failed to fetch")) },
+        { name: "the body is not JSON", fetch: () => sinon.stub().resolves(snippetResponse(200, "{ not json")) },
+      ].forEach(({ name, fetch }) => {
+        it(`should resolve data to null when ${name}`, async function () {
+          const win = snippetWindow(PAGE_URL, { fetch: fetch() });
+
+          runPageSnippet(win);
+
+          expect(await win.neuwoRtd.data).to.be.null;
+        });
+      });
+
+      it("should resolve data to null after the timeout", async function () {
+        const timer = new AbortController();
+        const win = snippetWindow(PAGE_URL, {
+          AbortSignal: { timeout: sinon.stub().returns(timer.signal) },
+          fetch: (url, options) =>
+            new Promise((resolve, reject) => {
+              options.signal.addEventListener("abort", () => reject(options.signal.reason));
+            }),
+        });
+
+        runPageSnippet(win);
+        timer.abort(new DOMException("signal timed out", "TimeoutError"));
+
+        expect(await win.neuwoRtd.data).to.be.null;
+      });
+
+      it("should use the top window's address when it can read it", function () {
+        const win = snippetWindow("https://www.example.com/frame", { top: { location: { href: PAGE_URL } } });
+
+        runPageSnippet(win);
+
+        expect(win.neuwoRtd.url).to.equal(PAGE_URL);
+        expect(win.fetch.firstCall.args[0]).to.equal(SNIPPET_API_URL + "?token=token-a&url=" + encodeURIComponent(PAGE_URL));
+      });
+
+      it("should use its own address when it cannot read the top window's", function () {
+        const frameUrl = "https://www.example.com/frame";
+        const crossOriginTop = {
+          get location() {
+            throw new DOMException("Blocked a frame from accessing a cross-origin frame", "SecurityError");
+          },
+        };
+        const win = snippetWindow(frameUrl, { top: crossOriginTop });
+
+        runPageSnippet(win);
+
+        expect(win.neuwoRtd.url).to.equal(frameUrl);
+        expect(win.fetch.firstCall.args[0]).to.equal(SNIPPET_API_URL + "?token=token-a&url=" + encodeURIComponent(frameUrl));
+      });
+
+      it("should do nothing when window.neuwoRtd already exists", function () {
+        const existing = { url: PAGE_URL, version: "4.0.0", data: null };
+        const win = snippetWindow(PAGE_URL, { neuwoRtd: existing });
+
+        runPageSnippet(win);
+
+        expect(win.neuwoRtd).to.equal(existing);
+        expect(win.fetch.called, "should not fetch").to.be.false;
+      });
+
+      it("should not throw and store null data when fetch is missing", function () {
+        const win = snippetWindow(PAGE_URL, { fetch: undefined });
+
+        expect(() => runPageSnippet(win)).to.not.throw();
+
+        expect(win.neuwoRtd).to.deep.equal({ url: PAGE_URL, version: "4.0.0", data: null });
+      });
+
+      it("should fetch without a timeout when AbortSignal.timeout is missing", function () {
+        [undefined, {}].forEach((abortSignal) => {
+          const win = snippetWindow(PAGE_URL, { AbortSignal: abortSignal });
+
+          runPageSnippet(win);
+
+          expect(win.fetch.firstCall.args[1], JSON.stringify(abortSignal)).to.deep.equal({});
+        });
+      });
+    });
+
+    describe("adoption by the module", function () {
+      let logWarnStub;
+
+      beforeEach(function () {
+        logWarnStub = sinon.stub(utils, "logWarn");
+      });
+
+      afterEach(function () {
+        logWarnStub.restore();
+      });
+
+      function snippetConfig(extraParams = {}) {
+        return config({ websiteToAnalyseUrl: PAGE_URL, ...extraParams });
+      }
+
+      it("should adopt the snippet's answer for the first auction without its own request", async function () {
+        window.neuwoRtd = pageSnippet(PAGE_URL, snippetResponse(200, okBody()));
+        const conf = snippetConfig();
+
+        neuwo.neuwoRtdModule.init(conf);
+        const { bidsConfig, callback } = auction(conf);
+        await snippetAnswered();
+
+        expect(server.requests.length, "should not call the Neuwo API").to.equal(0);
+        expect(bidsConfig.ortb2Fragments.global).to.deep.equal(enrichedOrtb2());
+        expect(callback.calledOnce, "should continue the auction once").to.be.true;
+        expect(groupOf()).to.equal("enriched");
+        expect(logWarnStub.called, "should not warn for the same page").to.be.false;
+      });
+
+      it("should keep the snippet's final answer for later auctions", async function () {
+        window.neuwoRtd = pageSnippet(PAGE_URL, snippetResponse(200, okBody("baseline")));
+        const conf = snippetConfig();
+
+        neuwo.neuwoRtdModule.init(conf);
+        await snippetAnswered();
+        auction(conf);
+        const { bidsConfig } = auction(conf);
+        await flushPromises();
+
+        expect(server.requests.length, "should not call the Neuwo API").to.equal(0);
+        expect(bidsConfig.ortb2Fragments.global, "should merge nothing").to.deep.equal({});
+        expect(groupOf()).to.equal("baseline");
+      });
+
+      it("should not warn when only the query or the fragment differs", async function () {
+        window.neuwoRtd = pageSnippet(PAGE_URL + "?utm_source=x#top", snippetResponse(200, okBody()));
+
+        neuwo.neuwoRtdModule.init(snippetConfig());
+        await snippetAnswered();
+
+        expect(logWarnStub.called, "should not warn").to.be.false;
+      });
+
+      [
+        { name: "host", url: "https://news.example.com/article" },
+        { name: "path", url: "https://www.example.com/other" },
+      ].forEach(({ name, url }) => {
+        it(`should warn once when the snippet's ${name} differs, and still adopt its answer`, async function () {
+          window.neuwoRtd = pageSnippet(url, snippetResponse(200, okBody()));
+          const conf = snippetConfig();
+
+          neuwo.neuwoRtdModule.init(conf);
+          const { bidsConfig } = auction(conf);
+          auction(conf);
+          await snippetAnswered();
+
+          expect(logWarnStub.calledOnce, "should warn once").to.be.true;
+          expect(logWarnStub.firstCall.args[0]).to.equal("NeuwoRTDModule");
+          expect(logWarnStub.firstCall.args[2]).to.match(/page snippet/);
+          expect(logWarnStub.firstCall.args.slice(3)).to.include.members([url, PAGE_URL]);
+          expect(server.requests.length, "should still adopt the snippet's answer").to.equal(0);
+          expect(bidsConfig.ortb2Fragments.global).to.deep.equal(enrichedOrtb2());
+        });
+      });
+
+      it("should set the group of a snippet 404 for the auctions it answered, without categories", async function () {
+        window.neuwoRtd = pageSnippet(PAGE_URL, snippetResponse(404, notReadyBody("baseline")));
+        const conf = snippetConfig();
+
+        neuwo.neuwoRtdModule.init(conf);
+        const { bidsConfig, callback } = auction(conf);
+        await snippetAnswered();
+
+        expect(server.requests.length, "the auction should wait for the snippet").to.equal(0);
+        expect(bidsConfig.ortb2Fragments.global, "should write nothing").to.deep.equal({});
+        expect(callback.calledOnce, "should continue the auction once").to.be.true;
+        expect(groupOf()).to.equal("baseline");
+      });
+
+      [
+        {
+          name: "a 404",
+          data: () => pageSnippet(PAGE_URL, snippetResponse(404, notReadyBody("enriched"))).data,
+        },
+        { name: "null data", data: () => Promise.resolve(null) },
+        { name: "data that rejects", data: () => Promise.reject(new Error("replaced by the page")) },
+        { name: "an answer without a valid group", data: () => Promise.resolve({ ortb2: enrichedOrtb2() }) },
+      ].forEach(({ name, data }) => {
+        it(`should request again at the next auction after ${name} from the snippet`, async function () {
+          const conf = snippetConfig();
+
+          const unhandled = await unhandledRejectionsDuring(async () => {
+            window.neuwoRtd = { url: PAGE_URL, version: "4.0.0", data: data() };
+            neuwo.neuwoRtdModule.init(conf);
+            expect(server.requests.length, "init should wait for the snippet").to.equal(0);
+            await snippetAnswered();
+          });
+          expect(unhandled, "should leave no unhandled rejection").to.deep.equal([]);
+
+          const { bidsConfig } = auction(conf);
+          expect(server.requests.length, "the auction should request again").to.equal(1);
+          respondOk(server.requests[0]);
+          await flushPromises();
+
+          expect(bidsConfig.ortb2Fragments.global).to.deep.equal(enrichedOrtb2());
+        });
+      });
+
+      it("should serve only the first auction from the snippet's answer when enableCache is false", async function () {
+        window.neuwoRtd = pageSnippet(PAGE_URL, snippetResponse(200, okBody()));
+        const conf = snippetConfig({ enableCache: false });
+
+        neuwo.neuwoRtdModule.init(conf);
+        await snippetAnswered();
+        const { bidsConfig } = auction(conf);
+        await flushPromises();
+        expect(server.requests.length, "the first auction should use the snippet's answer").to.equal(0);
+        expect(bidsConfig.ortb2Fragments.global).to.deep.equal(enrichedOrtb2());
+
+        auction(conf);
+        expect(server.requests.length, "the second auction should request again").to.equal(1);
+      });
+
+      [null, undefined, "x", true, ["data"], { url: PAGE_URL, version: "4.0.0" }].forEach((value) => {
+        it(`should make its own request in init when window.neuwoRtd is ${JSON.stringify(value)}`, function () {
+          window.neuwoRtd = value;
+
+          expect(neuwo.neuwoRtdModule.init(snippetConfig()), "init should succeed").to.be.true;
+
+          expect(server.requests.length, "init should call the Neuwo API").to.equal(1);
+          expect(logWarnStub.called, "should not warn").to.be.false;
+        });
+      });
+
+      it("should leave window.neuwoRtd unchanged", async function () {
+        const snippet = pageSnippet(PAGE_URL, snippetResponse(200, okBody()));
+        const data = snippet.data;
+        window.neuwoRtd = snippet;
+        const conf = snippetConfig();
+
+        neuwo.neuwoRtdModule.init(conf);
+        auction(conf);
+        await snippetAnswered();
+
+        expect(window.neuwoRtd).to.equal(snippet);
+        expect(Object.keys(snippet)).to.deep.equal(["url", "version", "data"]);
+        expect(snippet.url).to.equal(PAGE_URL);
+        expect(snippet.version).to.equal("4.0.0");
+        expect(snippet.data).to.equal(data);
+      });
     });
   });
 });
