@@ -26,7 +26,9 @@ import {
   deepAccess,
   deepClone,
   deepSetValue,
+  isArray,
   isPlainObject,
+  isStr,
   logError,
   logInfo,
   logWarn,
@@ -35,7 +37,7 @@ import {
 
 const MODULE_NAME = "NeuwoRTDModule";
 const MODULE_VERSION = "4.0.0";
-const SNIPPET_VERSION = "4.0.0";
+const SNIPPET_MAJOR = "4";
 
 const ENRICHMENT_GROUP_KEY = "neuwo_rtd_group";
 const ENRICHMENT_GROUPS = {
@@ -61,6 +63,13 @@ const MOVED_SETTINGS = [
   "stripQueryParams",
   "stripFragments",
   "enrichmentShareSettings",
+];
+
+const URL_CLEANING_SETTINGS = [
+  "stripAllQueryParams",
+  "stripQueryParamsForDomains",
+  "stripQueryParams",
+  "stripFragments",
 ];
 
 const MAX_CACHE_ENTRIES = 10;
@@ -106,7 +115,10 @@ function init(moduleConfig, userConsent) {
     );
   }
   MOVED_SETTINGS.filter((name) => params[name] !== undefined).forEach((name) => {
-    logWarn(MODULE_NAME, "init():", "Ignoring " + name + ": this setting moved to the Neuwo portal");
+    const cleaning = URL_CLEANING_SETTINGS.includes(name)
+      ? ". The module sends the page URL without its fragment and the Neuwo server applies the portal's cleaning after receiving it; to keep query strings in the browser, set websiteToAnalyseUrl and leave out the page snippet"
+      : "";
+    logWarn(MODULE_NAME, "init():", "Ignoring " + name + ": this setting moved to the Neuwo portal" + cleaning);
   });
   const referer = detectReferer(window)();
   const apiUrl = buildNeuwoApiUrl(params, () => referer);
@@ -123,8 +135,8 @@ function init(moduleConfig, userConsent) {
 /**
  * Waits for the Neuwo API answer for the page and, in the enriched group, merges its `ortb2` into the bid request.
  * Waits on the stored request for the URL when there is one, and starts a request otherwise. With `enableCache` off,
- * overlapping auctions may share one in-flight request, and the early answer from `init()` serves the first auction
- * once, after which each auction asks again.
+ * only the request started by `init()` (its own or the page snippet's) is shared, and only with the first auction;
+ * every other auction makes its own request, even when auctions overlap.
  *
  * @param {Object} reqBidsConfigObj The bid request configuration object.
  * @param {function} callback The callback function to continue the auction.
@@ -198,11 +210,12 @@ export function getTargetingData(adUnitCodes) {
  */
 export function buildNeuwoApiUrl(params, readReferer = getRefererInfo) {
   const { neuwoApiUrl, neuwoApiToken, websiteToAnalyseUrl } = params;
-  const pageUrl = websiteToAnalyseUrl || readReferer().page;
-  if (!pageUrl) {
+  const page = websiteToAnalyseUrl || readReferer().page;
+  if (!page) {
     logError(MODULE_NAME, "buildNeuwoApiUrl():", "No URL available to analyse");
     return null;
   }
+  const pageUrl = page.split("#")[0];
   const joiner = neuwoApiUrl.indexOf("?") < 0 ? "?" : "&";
   const apiUrl =
     neuwoApiUrl +
@@ -231,22 +244,30 @@ export function toAnswer(body) {
 
 /**
  * Merges copies of the allowed paths of an answer's `ortb2` into the global ORTB2 fragments, keeping existing values.
- * Warns once about anything else in `ortb2`, which is ignored.
+ * An allowed path holds an array of strings (`cat` paths) or of objects (`data` paths); anything else is not written.
+ * Warns once about that and about anything else in `ortb2`, which is ignored.
  *
  * @param {Object} reqBidsConfigObj The bid request configuration object.
  * @param {Object} ortb2 The `ortb2` object of a final answer.
  */
 export function mergeOrtb2(reqBidsConfigObj, ortb2) {
   const allowed = {};
+  const ignored = [];
   ORTB2_PATHS.forEach((path) => {
     const value = deepAccess(ortb2, path);
-    if (value !== undefined) {
+    if (value === undefined) {
+      return;
+    }
+    const isItem = path.endsWith(".data") ? isPlainObject : isStr;
+    if (isArray(value) && value.every(isItem)) {
       deepSetValue(allowed, path, deepClone(value));
+    } else {
+      ignored.push(path);
     }
   });
-  const ignored = findIgnoredPaths(ortb2, "");
+  ignored.push(...findIgnoredPaths(ortb2, ""));
   if (ignored.length > 0) {
-    logWarn(MODULE_NAME, "mergeOrtb2():", "Ignoring ortb2 fields outside the allowed paths:", ignored);
+    logWarn(MODULE_NAME, "mergeOrtb2():", "Ignoring ortb2 fields outside the allowed paths or with the wrong type:", ignored);
   }
   mergeDeep(reqBidsConfigObj.ortb2Fragments.global, allowed);
 }
@@ -366,15 +387,15 @@ function pageSnippetAnswer(pageUrl) {
   if (!isPlainObject(snippet) || !("data" in snippet)) {
     return null;
   }
-  if (snippet.version !== SNIPPET_VERSION) {
+  if (!isStr(snippet.version) || !snippet.version.startsWith(SNIPPET_MAJOR + ".")) {
     logWarn(
       MODULE_NAME,
       "init():",
-      "The Neuwo page snippet is outdated (" +
-        (snippet.version ? "version " + snippet.version : "it has no version") +
+      "Unsupported Neuwo page snippet version (" +
+        (snippet.version ? snippet.version : "no version") +
         "). Replace it with the " +
-        SNIPPET_VERSION +
-        " snippet. Ignoring it and requesting the answer instead."
+        SNIPPET_MAJOR +
+        ".x snippet. Ignoring it and requesting the answer instead."
     );
     return null;
   }
