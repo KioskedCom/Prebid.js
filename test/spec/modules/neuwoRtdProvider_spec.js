@@ -494,12 +494,12 @@ describe("neuwoRtdModule", function () {
       }
     });
 
-    it("should build the exact URL for a page with a query and a fragment", function () {
+    it("should build the exact URL for a page with a query, without its fragment", function () {
       const page = "https://www.example.com/news/story?id=7&utm_source=x#comments";
 
       expect(neuwo.buildNeuwoApiUrl(config().params, () => ({ page }))).to.equal(
         NEUWO_API_URL +
-          "?token=token-a&url=https%3A%2F%2Fwww.example.com%2Fnews%2Fstory%3Fid%3D7%26utm_source%3Dx%23comments"
+          "?token=token-a&url=https%3A%2F%2Fwww.example.com%2Fnews%2Fstory%3Fid%3D7%26utm_source%3Dx"
       );
     });
 
@@ -693,6 +693,35 @@ describe("neuwoRtdModule", function () {
       expect(logWarnStub.firstCall.args[3]).to.deep.equal(["site.page", "site.content.title"]);
     });
 
+    it("should keep the publisher's user.data and warn when the answer's user.data is null", function () {
+      const bidsConfig = bidsConfiglike();
+      const publisherUserData = { name: "publisher.example", segment: [{ id: "2" }] };
+      bidsConfig.ortb2Fragments.global = { user: { data: [publisherUserData] } };
+
+      neuwo.mergeOrtb2(bidsConfig, { user: { data: null } });
+
+      expect(bidsConfig.ortb2Fragments.global).to.deep.equal({ user: { data: [publisherUserData] } });
+      expect(logWarnStub.calledOnce, "should warn once").to.be.true;
+      expect(logWarnStub.firstCall.args[3]).to.deep.equal(["user.data"]);
+    });
+
+    [
+      { name: "a scalar site.cat", ortb2: { site: { cat: "IAB12" } }, path: "site.cat" },
+      { name: "a number in site.pagecat", ortb2: { site: { pagecat: ["IAB12", 7] } }, path: "site.pagecat" },
+      { name: "a string in user.data", ortb2: { user: { data: ["x"] } }, path: "user.data" },
+      { name: "a false site.content.cat", ortb2: { site: { content: { cat: false } } }, path: "site.content.cat" },
+    ].forEach(({ name, ortb2, path }) => {
+      it(`should not write ${name} and should warn`, function () {
+        const bidsConfig = bidsConfiglike();
+        bidsConfig.ortb2Fragments.global = { site: { cat: ["IAB1"] } };
+
+        neuwo.mergeOrtb2(bidsConfig, ortb2);
+
+        expect(bidsConfig.ortb2Fragments.global).to.deep.equal({ site: { cat: ["IAB1"] } });
+        expect(logWarnStub.firstCall.args[3]).to.deep.equal([path]);
+      });
+    });
+
     it("should write nothing and not warn for an empty ortb2", function () {
       const bidsConfig = bidsConfiglike();
 
@@ -778,6 +807,23 @@ describe("neuwoRtdModule", function () {
         await flushPromises();
         expect(bidsConfig.ortb2Fragments.global).to.deep.equal(enrichedOrtb2());
       }
+    });
+
+    it("should make a request per overlapping auction when enableCache is false", async function () {
+      const conf = pageConfig("no-cache-overlap", { enableCache: false });
+
+      const first = auction(conf);
+      const second = auction(conf);
+      expect(server.requests.length, "each auction should request").to.equal(2);
+
+      respondOk(server.requests[0]);
+      respondOk(server.requests[1]);
+      await flushPromises();
+
+      [first, second].forEach(({ bidsConfig, callback }) => {
+        expect(bidsConfig.ortb2Fragments.global).to.deep.equal(enrichedOrtb2());
+        expect(callback.calledOnce, "should continue each auction once").to.be.true;
+      });
     });
 
     it("should share a pending request between concurrent auctions", async function () {
@@ -1350,6 +1396,7 @@ describe("neuwoRtdModule", function () {
       [
         { name: "a 3.x snippet", legacy: { group: "enriched" }, found: /no version/ },
         { name: "another version", legacy: { version: "3.9.0", url: PAGE_URL }, found: /3\.9\.0/ },
+        { name: "a non-string version", legacy: { version: 4, url: PAGE_URL }, found: /4/ },
       ].forEach(({ name, legacy, found }) => {
         it(`should warn once, not adopt it and make its own request for ${name}`, async function () {
           window.neuwoRtd = { ...legacy, data: Promise.resolve({ ortb2: enrichedOrtb2() }) };
@@ -1359,14 +1406,28 @@ describe("neuwoRtdModule", function () {
 
           expect(server.requests.length, "init should call the Neuwo API").to.equal(1);
           expect(logWarnStub.callCount, "should warn once").to.equal(1);
-          expect(logWarnStub.firstCall.args.join(" ")).to.match(/page snippet is outdated/).and.to.match(found);
-          expect(logWarnStub.firstCall.args.join(" ")).to.match(/4\.0\.0/);
+          expect(logWarnStub.firstCall.args.join(" ")).to.match(/Unsupported Neuwo page snippet version/).and.to.match(found);
+          expect(logWarnStub.firstCall.args.join(" ")).to.match(/4\.x snippet/);
           const { bidsConfig } = auction(conf);
           expect(server.requests.length, "the auction should wait for init's request").to.equal(1);
           respondOk(server.requests[0]);
           await flushPromises();
           expect(bidsConfig.ortb2Fragments.global).to.deep.equal(enrichedOrtb2());
         });
+      });
+
+      it("should adopt a 4.0.1 snippet without its own request", async function () {
+        window.neuwoRtd = { ...pageSnippet(PAGE_URL, snippetResponse(200, okBody())), version: "4.0.1" };
+        const conf = snippetConfig();
+
+        neuwo.neuwoRtdModule.init(conf);
+        await snippetAnswered();
+        const { bidsConfig } = auction(conf);
+        await flushPromises();
+
+        expect(server.requests.length, "should not call the Neuwo API").to.equal(0);
+        expect(logWarnStub.called, "should not warn").to.be.false;
+        expect(bidsConfig.ortb2Fragments.global).to.deep.equal(enrichedOrtb2());
       });
 
       it("should adopt a 4.0.0 snippet whose data is null as no answer and ask again at the first auction", async function () {
