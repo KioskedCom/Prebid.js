@@ -35,6 +35,7 @@ import {
 
 const MODULE_NAME = "NeuwoRTDModule";
 const MODULE_VERSION = "4.0.0";
+const SNIPPET_VERSION = "4.0.0";
 
 const ENRICHMENT_GROUP_KEY = "neuwo_rtd_group";
 const ENRICHMENT_GROUPS = {
@@ -121,7 +122,9 @@ function init(moduleConfig, userConsent) {
 
 /**
  * Waits for the Neuwo API answer for the page and, in the enriched group, merges its `ortb2` into the bid request.
- * Waits on the stored request for the URL when there is one, and starts a request otherwise.
+ * Waits on the stored request for the URL when there is one, and starts a request otherwise. With `enableCache` off,
+ * overlapping auctions may share one in-flight request, and the early answer from `init()` serves the first auction
+ * once, after which each auction asks again.
  *
  * @param {Object} reqBidsConfigObj The bid request configuration object.
  * @param {function} callback The callback function to continue the auction.
@@ -363,14 +366,14 @@ function pageSnippetAnswer(pageUrl) {
   if (!isPlainObject(snippet) || !("data" in snippet)) {
     return null;
   }
-  if (snippet.version !== MODULE_VERSION) {
+  if (snippet.version !== SNIPPET_VERSION) {
     logWarn(
       MODULE_NAME,
       "init():",
       "The Neuwo page snippet is outdated (" +
         (snippet.version ? "version " + snippet.version : "it has no version") +
         "). Replace it with the " +
-        MODULE_VERSION +
+        SNIPPET_VERSION +
         " snippet. Ignoring it and requesting the answer instead."
     );
     return null;

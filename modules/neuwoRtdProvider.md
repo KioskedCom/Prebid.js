@@ -43,7 +43,7 @@ pbjs.setConfig({
 | `params.neuwoApiUrl`              | String  | Yes      |                        | The Neuwo Edge API endpoint URL: an absolute URL whose path ends in `/edge/v2/iab`. Other URLs log a warning.                                                                                     |
 | `params.neuwoApiToken`            | String  | Yes      |                        | Your unique API token provided by Neuwo.                                                                                                                                                          |
 | `params.websiteToAnalyseUrl`      | String  | No       | The current page URL   | The URL to analyse instead of the current page.                                                                                                                                                   |
-| `params.enableCache`              | Boolean | No       | `true`                 | If `true`, keeps the answer for a page URL once the API has given a final one. Set to `false` to ask again at every auction after the first. See [Answers and Retries](#answers-and-retries).    |
+| `params.enableCache`              | Boolean | No       | `true`                 | If `true`, keeps the answer for a page URL once the API has given a final one. With `false`, the early answer (from `init` or the page snippet) serves the first auction once, then each later auction asks, and overlapping auctions may share one in-flight request. See [Answers and Retries](#answers-and-retries).    |
 
 ### Settings on the Neuwo Portal
 
@@ -111,8 +111,7 @@ The API answers with a `group` (`enriched` or `baseline`) and, when the page is 
 
 - A 200 answer in either group is final for that page URL while `enableCache` is `true`. The module does not ask again for it, so the group stays the same for the page URL.
 - A 404, an error or a timeout is not kept. The next auction on that page asks again, and the server draws the group again.
-- The module never asks again after a 200.
-- With `enableCache: false`, the call started at `setConfig` serves the first auction only. Every later auction makes its own call, which can help with dynamic content.
+- With `enableCache: false`, the early answer serves the first auction only. Every later auction asks again, which can help with dynamic content; overlapping auctions may share one in-flight request.
 - Overlapping auctions that start while a call is running share it when `enableCache` is `true`.
 
 ### The `neuwo_rtd_group` Key
@@ -155,10 +154,10 @@ Paste the snippet inline in the page `<head>`, before the Prebid.js script tag, 
 
 The snippet sets `window.neuwoRtd` once, unless it already exists, and the module reads it once, when it initialises and never writes it:
 
-| Field     | Type                          | Meaning                                                                          |
-| :-------- | :---------------------------- | :------------------------------------------------------------------------------- |
-| `url`     | String                        | The page the snippet analysed: the top page when readable, otherwise the frame   |
-| `version` | String                        | The snippet version, `"4.0.0"`                                                   |
+| Field     | Type                                   | Meaning                                                                               |
+| :-------- | :------------------------------------- | :------------------------------------------------------------------------------------ |
+| `url`     | String                                 | The page the snippet analysed: the top page when readable, otherwise the frame        |
+| `version` | String                                 | The snippet version, `"4.0.0"`                                                        |
 | `data`    | A promise of the API answer, or `null` | The parsed answer body, or `null` when the call failed, timed out or was not possible |
 
 **How the module uses it:**
