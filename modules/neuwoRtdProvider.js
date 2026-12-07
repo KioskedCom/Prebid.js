@@ -10,7 +10,8 @@
  * It sends the API token and the page URL to the Neuwo Edge API, which applies the publisher's settings from the
  * Neuwo portal, draws the enrichment share group and answers with ready-made OpenRTB 2 data. In the enriched group,
  * the module merges that data into the bid request's global ORTB2 fragments. It also sets the `neuwo_rtd_group`
- * ad server targeting key from the answer.
+ * ad server targeting key from the answer. When the Neuwo page snippet has already asked the Edge API, the module
+ * adopts the snippet's answer from `window.neuwoRtd` instead of asking again.
  *
  * @see {@link https://docs.prebid.org/dev-docs/add-rtd-submodule.html} for more information on development of Prebid.js RTD modules.
  * @see {@link https://docs.prebid.org/features/firstPartyData.html} for more information on Prebid.js First Party Data.
@@ -63,7 +64,6 @@ const MOVED_SETTINGS = [
 
 // Maximum number of API requests to keep. Oldest entries are evicted when exceeded.
 const MAX_CACHE_ENTRIES = 10;
-// API request promises keyed by full API URL: pending while in flight, then kept only for a final answer.
 let answerRequests = {};
 let groupByUrl = {};
 let lastApiUrl;
@@ -79,7 +79,8 @@ export function clearCache() {
 }
 
 /**
- * Validates the configuration and starts the Neuwo API request for the page, so the first auction does not have to.
+ * Validates the configuration and starts the Neuwo API request for the page, or adopts the page snippet's answer, so
+ * the first auction does not have to.
  *
  * @param {Object} moduleConfig The module configuration.
  * @param {Object} userConsent The user consent object.
@@ -107,9 +108,13 @@ function init(moduleConfig, userConsent) {
   MOVED_SETTINGS.filter((name) => params[name] !== undefined).forEach((name) => {
     logWarn(MODULE_NAME, "init():", "Ignoring " + name + ": this setting moved to the Neuwo portal");
   });
-  const apiUrl = buildNeuwoApiUrl(params, detectReferer(window));
+  const referer = detectReferer(window)();
+  const apiUrl = buildNeuwoApiUrl(params, () => referer);
   if (apiUrl) {
-    requestAnswer(apiUrl, params.enableCache);
+    lastApiUrl = apiUrl;
+    if (!answerRequests[apiUrl]) {
+      storeRequest(apiUrl, pageSnippetAnswer(params.websiteToAnalyseUrl || referer.page) || callNeuwoApi(apiUrl));
+    }
   }
   return true;
 }
@@ -260,13 +265,6 @@ export function samePage(a, b) {
   }
 }
 
-/**
- * Lists the paths in `ortb2` that are neither an allowed path nor a parent of one.
- *
- * @param {Object} obj The object to search.
- * @param {string} prefix The dot-notation path of `obj`, ending in a dot unless empty.
- * @returns {string[]} The ignored paths, in key order.
- */
 function findIgnoredPaths(obj, prefix) {
   const ignored = [];
   Object.keys(obj).forEach((key) => {
@@ -310,12 +308,6 @@ function callNeuwoApi(apiUrl) {
   });
 }
 
-/**
- * Parses a JSON text.
- *
- * @param {string} text The text to parse.
- * @returns {*} The parsed value, or `null` when the text is not JSON.
- */
 function parseJson(text) {
   try {
     return JSON.parse(text);
@@ -326,32 +318,63 @@ function parseJson(text) {
 
 /**
  * Returns the stored request for an API URL, starting it when there is none, and sets the URL as the last requested.
- * A request is kept after it ends only when its answer is final and `enableCache` is on, so the next caller retries.
+ * With `enableCache` off, the auction takes the request out of the store, so a final answer that `init()` started
+ * serves the first auction only and every later auction asks again.
  *
  * @param {string} apiUrl The full API URL, used as the key.
- * @param {boolean} [enableCache=true] If true, keeps a final answer.
+ * @param {boolean} [enableCache=true] If true, keeps a final answer for later auctions.
  * @returns {Promise<Object|null>} The answer, or `null` when there is none.
  */
 function requestAnswer(apiUrl, enableCache = true) {
   lastApiUrl = apiUrl;
-  if (!answerRequests[apiUrl]) {
-    // Object.keys() preserves string insertion order in modern JS engines.
-    const keys = Object.keys(answerRequests);
-    if (keys.length >= MAX_CACHE_ENTRIES) {
-      delete answerRequests[keys[0]];
-    }
-    const request = callNeuwoApi(apiUrl).then((answer) => {
+  const request = answerRequests[apiUrl] || storeRequest(apiUrl, callNeuwoApi(apiUrl));
+  if (!enableCache) {
+    delete answerRequests[apiUrl];
+  }
+  return request;
+}
+
+function storeRequest(apiUrl, pendingAnswer) {
+  // Object.keys() preserves string insertion order in modern JS engines.
+  const keys = Object.keys(answerRequests);
+  if (keys.length >= MAX_CACHE_ENTRIES) {
+    delete answerRequests[keys[0]];
+  }
+  const request = pendingAnswer
+    .catch((ex) => {
+      logError(MODULE_NAME, "storeRequest():", "No answer from the Neuwo API:", ex);
+      return null;
+    })
+    .then((answer) => {
       if (answer) {
         groupByUrl[apiUrl] = answer.group;
       }
-      if (!(answer?.final && enableCache) && answerRequests[apiUrl] === request) {
+      if (!answer?.final && answerRequests[apiUrl] === request) {
         delete answerRequests[apiUrl];
       }
       return answer;
     });
-    answerRequests[apiUrl] = request;
+  answerRequests[apiUrl] = request;
+  return request;
+}
+
+function pageSnippetAnswer(pageUrl) {
+  const snippet = window.neuwoRtd;
+  if (!isPlainObject(snippet) || !("data" in snippet)) {
+    return null;
   }
-  return answerRequests[apiUrl];
+  if (!samePage(snippet.url, pageUrl)) {
+    logWarn(
+      MODULE_NAME,
+      "init():",
+      "Using the answer of a Neuwo page snippet that analysed another page:",
+      snippet.url,
+      "instead of",
+      pageUrl
+    );
+  }
+  logInfo(MODULE_NAME, "init():", "Using the answer from the Neuwo page snippet for", snippet.url);
+  return Promise.resolve(snippet.data).then(toAnswer);
 }
 
 /**
