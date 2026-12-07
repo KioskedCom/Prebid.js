@@ -6,7 +6,7 @@
 
 ## Description
 
-The Neuwo RTD provider fetches real-time contextual data from the Neuwo Edge API. The module sends only your API token and the page URL. The Neuwo API applies the settings of the token, which are managed on the Neuwo portal, draws the enrichment group of the page load and answers with ready-made OpenRTB 2 data. In the enriched group, the module merges that data into the bid request. This enrichment allows bidders to leverage Neuwo's contextual analysis for more precise targeting and decision-making.
+The Neuwo RTD provider fetches real-time contextual data from the Neuwo Edge API. The module sends only your API token and the page URL. The Neuwo API applies the settings of the token, which are managed on the Neuwo portal, draws the enrichment group for the request and answers with ready-made OpenRTB 2 data. In the enriched group, the module merges that data into the bid request. This enrichment allows bidders to leverage Neuwo's contextual analysis for more precise targeting and decision-making.
 
 To get started, you can generate your API token at [https://neuwo.ai/generatetoken/](https://neuwo.ai/generatetoken/), send us an email to [neuwo-helpdesk@neuwo.ai](mailto:neuwo-helpdesk@neuwo.ai) or [contact us here](https://neuwo.ai/contact-us/).
 
@@ -36,14 +36,14 @@ pbjs.setConfig({
 
 **Parameters**
 
-| Name                              | Type    | Required | Default                | Description                                                                                                                                                                                       |
-| :-------------------------------- | :------ | :------- | :--------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `name`                            | String  | Yes      |                        | The name of the module, which is `NeuwoRTDModule`.                                                                                                                                                |
-| `params`                          | Object  | Yes      |                        | Container for module-specific parameters.                                                                                                                                                         |
-| `params.neuwoApiUrl`              | String  | Yes      |                        | The Neuwo Edge API endpoint URL: an absolute URL whose path ends in `/edge/v2/iab`. Other URLs log a warning.                                                                                     |
-| `params.neuwoApiToken`            | String  | Yes      |                        | Your unique API token provided by Neuwo.                                                                                                                                                          |
-| `params.websiteToAnalyseUrl`      | String  | No       | The current page URL   | The URL to analyse instead of the current page.                                                                                                                                                   |
-| `params.enableCache`              | Boolean | No       | `true`                 | If `true`, keeps the answer for a page URL once the API has given a final one. With `false`, the early answer (from `init` or the page snippet) serves the first auction once, then each later auction asks, and overlapping auctions may share one in-flight request. See [Answers and Retries](#answers-and-retries).    |
+| Name                         | Type    | Required | Default              | Description                                                                                                                                                                                                                                                                                                           |
+| :--------------------------- | :------ | :------- | :------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                       | String  | Yes      |                      | The name of the module, which is `NeuwoRTDModule`.                                                                                                                                                                                                                                                                    |
+| `params`                     | Object  | Yes      |                      | Container for module-specific parameters.                                                                                                                                                                                                                                                                             |
+| `params.neuwoApiUrl`         | String  | Yes      |                      | The Neuwo Edge API endpoint URL: an absolute URL whose path ends in `/edge/v2/iab`. Other URLs log a warning.                                                                                                                                                                                                         |
+| `params.neuwoApiToken`       | String  | Yes      |                      | Your unique API token provided by Neuwo.                                                                                                                                                                                                                                                                              |
+| `params.websiteToAnalyseUrl` | String  | No       | The current page URL | The URL to analyse instead of the current page.                                                                                                                                                                                                                                                                       |
+| `params.enableCache`         | Boolean | No       | `true`               | If `true`, keeps the answer for a page URL once the API has given a final one. With `false`, only the request started at `setConfig` (the module's own or the page snippet's) is shared, and only with the first auction; every other auction makes its own request. See [Answers and Retries](#answers-and-retries). |
 
 ### Settings on the Neuwo Portal
 
@@ -52,10 +52,12 @@ Everything else is managed per token on the Neuwo portal's Bid Enrichment page, 
 - the IAB content taxonomy version;
 - the OpenRTB 2.5 category fields (`site.cat`, `site.sectioncat`, `site.pagecat`, `site.content.cat`);
 - the taxonomy filters (relevance threshold and count per tier);
-- the URL cleaning (query parameters and fragments);
-- the enrichment share, which is the share of page loads in the enriched group, and its baseline group.
+- the URL cleaning (query parameters);
+- the enrichment share, which is the share of requests that the server puts in the enriched group, the rest being the baseline group. The server draws on every request, so one page load can get several draws, for example after a 404, with the cache off or after a single-page app changes the URL.
 
 The 3.x params `iabContentTaxonomyVersion`, `enableOrtb25Fields`, `iabTaxonomyFilters`, `stripAllQueryParams`, `stripQueryParamsForDomains`, `stripQueryParams`, `stripFragments` and `enrichmentShareSettings` have no effect any more. The module ignores them and logs a warning for each one left in the params.
+
+The module sends the page URL without its fragment, and the Neuwo server applies the portal's URL cleaning after receiving it. Publishers who need query strings to stay in the browser can set `websiteToAnalyseUrl` (for example the origin plus the path) and leave out the page snippet, which sends the full page URL.
 
 **When the module calls the Neuwo API**
 
@@ -63,9 +65,15 @@ The module starts the Neuwo API call as soon as Prebid.js processes `setConfig({
 
 If you set `pageUrl`, set it before `realTimeData` or in the same `setConfig` call. A `pageUrl` set later changes the analysed URL after the call has started, so the early response goes unused and the first auction makes a second call.
 
+### Upgrading from 3.x
+
+1. Set `neuwoApiUrl` to the `/edge/v2/iab` path. A v1 URL answers without a group, so the module adds nothing and sets no key.
+2. Remove the 3.x settings from the params (see [Settings on the Neuwo Portal](#settings-on-the-neuwo-portal)) and set them on the Neuwo portal's Bid Enrichment page before the 4.0.0 build goes live.
+3. Replace the 3.x page snippet with the 4.0.0 one (see [Page Snippet](#page-snippet-faster-start)).
+
 ### What the Module Writes
 
-In the enriched group, the module merges the `ortb2` of the answer into the global ORTB2 fragments, only under these six paths. Anything else in the answer is ignored with a warning, and values already present are kept.
+In the enriched group, the module merges the `ortb2` of the answer into the global ORTB2 fragments, only under these six paths. Anything else in the answer is ignored with a warning, as is a path that does not hold an array of strings (`cat` paths) or of objects (`data` paths). Values already present are kept.
 
 | Path                   | Content                                                      |
 | :--------------------- | :----------------------------------------------------------- |
@@ -111,8 +119,8 @@ The API answers with a `group` (`enriched` or `baseline`) and, when the page is 
 
 - A 200 answer in either group is final for that page URL while `enableCache` is `true`. The module does not ask again for it, so the group stays the same for the page URL.
 - A 404, an error or a timeout is not kept. The next auction on that page asks again, and the server draws the group again.
-- With `enableCache: false`, the early answer serves the first auction only. Every later auction asks again, which can help with dynamic content; overlapping auctions may share one in-flight request.
-- Overlapping auctions that start while a call is running share it when `enableCache` is `true`.
+- With `enableCache: false`, only the request started at `setConfig` (the module's own or the page snippet's) is shared, and only with the first auction. Every other auction makes its own request, even when auctions overlap, which can help with dynamic content.
+- With `enableCache: true`, overlapping auctions that start while a call is running share it.
 
 ### The `neuwo_rtd_group` Key
 
@@ -162,8 +170,8 @@ The snippet sets `window.neuwoRtd` once, unless it already exists, and the modul
 
 **How the module uses it:**
 
-- The module adopts `window.neuwoRtd` only when it is an object with a `data` property and `version` is `"4.0.0"`. Then it makes no call of its own in `init`, and the first auction waits for the snippet's answer.
-- Any other object with `data`, such as a 3.x snippet or another script writing the 3.x shape without a `version`, is not adopted. The module logs one warning that the page snippet is outdated and should be replaced with the 4.0.0 snippet, naming the version it found or saying it has none, and makes its own call in `init`.
+- The module adopts `window.neuwoRtd` only when it is an object with a `data` property and a `version` that starts with `"4."`. Then it makes no call of its own in `init`, and the first auction waits for the snippet's answer.
+- Any other object with `data`, such as a 3.x snippet or another script writing the 3.x shape without a `version`, is not adopted. The module logs one warning about an unsupported page snippet version, naming the version it found or saying it has none, and asking for the 4.x snippet, and makes its own call in `init`.
 - When there is no `window.neuwoRtd`, the module makes its own call.
 - The snippet's answer follows the same rules as the module's own: a 200 is final, and a 404, an error, a timeout or `data: null` is not kept, so the next auction asks again.
 - If the snippet analysed another page than the module does (compared by host and path), the module logs a warning and still adopts the answer.
