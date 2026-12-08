@@ -39,6 +39,9 @@ const MODULE_NAME = "NeuwoRTDModule";
 const MODULE_VERSION = "4.0.0";
 const SNIPPET_MAJOR = "4";
 
+const API_PATH = /\/edge\/v2\/iab\/?$/;
+const OLD_API_PATH = /\/edge\/v1\/iab\/?$/;
+
 const ENRICHMENT_GROUP_KEY = "neuwo_rtd_group";
 const ENRICHMENT_GROUPS = {
   ENRICHED: "enriched",
@@ -106,7 +109,16 @@ function init(moduleConfig, userConsent) {
     logError(MODULE_NAME, "init():", "Missing Neuwo API Token");
     return false;
   }
-  if (!isValidApiUrl(params.neuwoApiUrl)) {
+  if (apiPathMatches(params.neuwoApiUrl, OLD_API_PATH)) {
+    logError(
+      MODULE_NAME,
+      "init():",
+      "The Neuwo API URL is the 3.x /edge/v1/iab endpoint, which answers without the portal settings; set neuwoApiUrl to the /edge/v2/iab path. Not starting with:",
+      params.neuwoApiUrl
+    );
+    return false;
+  }
+  if (!apiPathMatches(params.neuwoApiUrl, API_PATH)) {
     logWarn(
       MODULE_NAME,
       "init():",
@@ -414,14 +426,15 @@ function pageSnippetAnswer(pageUrl) {
 }
 
 /**
- * Checks that the Neuwo API URL is an absolute URL whose path ends in /edge/v2/iab.
+ * Checks that the Neuwo API URL is an absolute URL whose path matches an endpoint path.
  *
  * @param {string} url The configured Neuwo API URL.
- * @returns {boolean} `true` if the URL looks like a valid /edge/v2/iab endpoint URL, otherwise `false`.
+ * @param {RegExp} path `API_PATH` for the /edge/v2/iab endpoint, `OLD_API_PATH` for the 3.x /edge/v1/iab one.
+ * @returns {boolean} `true` if the URL is absolute and its path matches, otherwise `false`.
  */
-function isValidApiUrl(url) {
+function apiPathMatches(url, path) {
   try {
-    return /\/edge\/v2\/iab\/?$/.test(new URL(url).pathname);
+    return path.test(new URL(url).pathname);
   } catch (e) {
     return false;
   }

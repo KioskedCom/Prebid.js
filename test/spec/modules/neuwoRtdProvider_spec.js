@@ -245,9 +245,37 @@ describe("neuwoRtdModule", function () {
         expect(logWarnStub.called, "should not warn").to.be.false;
       });
 
-      it("should warn but still initialise for the 3.x /edge/v1/iab endpoint", function () {
-        expect(initWithUrl("https://edge.neuwo.ai/api/aitopics/edge/v1/iab")).to.be.true;
-        expectEndpointWarning();
+      describe("the 3.x /edge/v1/iab endpoint", function () {
+        let logErrorStub;
+
+        beforeEach(function () {
+          logErrorStub = sinon.stub(utils, "logError");
+        });
+
+        afterEach(function () {
+          logErrorStub.restore();
+        });
+
+        [
+          "https://edge.neuwo.ai/api/aitopics/edge/v1/iab",
+          "https://edge.neuwo.ai/api/aitopics/edge/v1/iab/",
+          "https://edge.neuwo.ai/api/aitopics/edge/v1/iab?environment=production",
+        ].forEach((neuwoApiUrl) => {
+          it(`should refuse to initialise with an error naming /edge/v2/iab for ${neuwoApiUrl}`, function () {
+            expect(initWithUrl(neuwoApiUrl)).to.be.false;
+            expect(logErrorStub.calledOnce, "should log one error").to.be.true;
+            expect(logErrorStub.firstCall.args[0]).to.equal("NeuwoRTDModule");
+            expect(logErrorStub.firstCall.args.join(" ")).to.match(/\/edge\/v1\/iab.*\/edge\/v2\/iab/);
+            expect(logWarnStub.called, "should not also warn").to.be.false;
+            expect(server.requests.length, "should not call the Neuwo API").to.equal(0);
+          });
+        });
+
+        it("should still only warn when /edge/v1/iab appears only in the query string", function () {
+          expect(initWithUrl("https://proxy.example.com/api?redirect=/edge/v1/iab")).to.be.true;
+          expect(logErrorStub.called, "should not log an error").to.be.false;
+          expectEndpointWarning();
+        });
       });
 
       it("should warn but still initialise when the URL has another path", function () {
