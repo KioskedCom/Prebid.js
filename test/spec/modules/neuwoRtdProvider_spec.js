@@ -1,4 +1,5 @@
 import * as neuwo from "modules/neuwoRtdProvider";
+import { auctionManager } from "src/auctionManager.js";
 import { config as prebidConfig } from "src/config.js";
 import * as refererDetection from "src/refererDetection.js";
 import * as utils from "src/utils.js";
@@ -29,6 +30,7 @@ const NEUWO_PAGE_SNIPPET = `(function (u, t) {
   var w = window, p = w.location.href;
   if (w.neuwoRtd) return;
   try { p = w.top.location.href; } catch (e) {}
+  p = p.split("#")[0];
   var o = { url: p, version: "4.0.0", data: null };
   try {
     var s = w.AbortSignal && AbortSignal.timeout ? { signal: AbortSignal.timeout(3000) } : {};
@@ -120,8 +122,8 @@ function auction(conf, bidsConfig = bidsConfiglike()) {
   return { bidsConfig, callback };
 }
 
-function groupOf() {
-  return neuwo.getTargetingData(["div-1"])["div-1"]?.neuwo_rtd_group;
+function groupOf(bidsConfig) {
+  return neuwo.getTargetingData(["div-1"], {}, {}, { auctionId: bidsConfig.auctionId })["div-1"]?.neuwo_rtd_group;
 }
 
 function apiCallCount(logInfoStub) {
@@ -1076,32 +1078,52 @@ describe("neuwoRtdModule", function () {
   });
 
   describe("getTargetingData", function () {
-    it("should set no key before any answer", function () {
-      expect(neuwo.getTargetingData(["div-1"])).to.deep.equal({});
+    let getAuctionStub;
 
-      auction(pageConfig("pending"));
-
-      expect(neuwo.getTargetingData(["div-1"]), "a pending request is no answer").to.deep.equal({});
+    afterEach(function () {
+      getAuctionStub?.restore();
+      getAuctionStub = undefined;
     });
 
-    it("should set the group of the latest answer for every ad unit code", async function () {
-      auction(pageConfig("targeting"));
+    function startAuctionBeforeAnswer() {
+      getAuctionStub = sinon.stub(auctionManager.index, "getAuction").returns({});
+    }
+
+    it("should set no key without an auction or before its answer", function () {
+      expect(neuwo.getTargetingData(["div-1"]), "no auction").to.deep.equal({});
+
+      const { bidsConfig } = auction(pageConfig("pending"));
+
+      expect(groupOf(bidsConfig), "a pending request is no answer").to.be.undefined;
+    });
+
+    it("should give the auction an id, and keep the one it already has", function () {
+      const { bidsConfig } = auction(pageConfig("targeting"));
+      const { bidsConfig: ownId } = auction(pageConfig("targeting"), { auctionId: "auction-1", ortb2Fragments: { global: {} } });
+
+      expect(bidsConfig.auctionId).to.be.a("string").and.not.be.empty;
+      expect(ownId.auctionId).to.equal("auction-1");
+    });
+
+    it("should set the group of the answer that served the auction for every ad unit code", async function () {
+      const { bidsConfig } = auction(pageConfig("targeting"));
       respondOk(server.requests[0]);
       await flushPromises();
 
-      expect(neuwo.getTargetingData(["div-1", "div-2"])).to.deep.equal({
+      expect(neuwo.getTargetingData(["div-1", "div-2"], {}, {}, { auctionId: bidsConfig.auctionId })).to.deep.equal({
         "div-1": { neuwo_rtd_group: "enriched" },
         "div-2": { neuwo_rtd_group: "enriched" },
       });
-      expect(neuwo.getTargetingData([]), "no codes give no targeting").to.deep.equal({});
+      expect(neuwo.getTargetingData([], {}, {}, { auctionId: bidsConfig.auctionId }), "no codes give no targeting").to.deep.equal({});
+      expect(neuwo.getTargetingData(["div-1"], {}, {}, { auctionId: "other" }), "another auction").to.deep.equal({});
     });
 
     it("should set baseline from a baseline 200", async function () {
-      auction(pageConfig("targeting"));
+      const { bidsConfig } = auction(pageConfig("targeting"));
       respondOk(server.requests[0], okBody("baseline"));
       await flushPromises();
 
-      expect(groupOf()).to.equal("baseline");
+      expect(groupOf(bidsConfig)).to.equal("baseline");
     });
 
     it("should set the group of a 404 answer, which writes no categories", async function () {
@@ -1109,58 +1131,122 @@ describe("neuwoRtdModule", function () {
       respondNotReady(server.requests[0], "baseline");
       await flushPromises();
 
-      expect(groupOf()).to.equal("baseline");
+      expect(groupOf(bidsConfig)).to.equal("baseline");
       expect(bidsConfig.ortb2Fragments.global).to.deep.equal({});
     });
 
-    it("should set enriched after a 404 baseline and a 200 enriched for the same page", async function () {
+    it("should label each auction with the answer that served it", async function () {
       const conf = pageConfig("targeting");
-      auction(conf);
+      const { bidsConfig: first } = auction(conf);
       respondNotReady(server.requests[0], "baseline");
       await flushPromises();
-      expect(groupOf()).to.equal("baseline");
 
-      auction(conf);
+      const { bidsConfig: second } = auction(conf);
       respondOk(server.requests[1]);
       await flushPromises();
 
-      expect(groupOf()).to.equal("enriched");
+      expect(groupOf(first)).to.equal("baseline");
+      expect(groupOf(second)).to.equal("enriched");
     });
 
-    it("should keep the latest group when a later request fails", async function () {
+    it("should set no key for an auction whose request failed", async function () {
       const conf = pageConfig("targeting");
-      auction(conf);
+      const { bidsConfig: first } = auction(conf);
       respondNotReady(server.requests[0], "baseline");
       await flushPromises();
 
-      auction(conf);
+      const { bidsConfig: second, callback } = auction(conf);
       server.requests[1].error();
       await flushPromises();
 
-      expect(groupOf()).to.equal("baseline");
+      expect(groupOf(second)).to.be.undefined;
+      expect(callback.calledOnce, "should continue the auction once").to.be.true;
+      expect(groupOf(first), "the earlier auction keeps its group").to.equal("baseline");
     });
 
-    it("should use the page of the last requested auction", async function () {
-      auction(pageConfig("page-a"));
+    [
+      { name: "an enriched 200", answer: (request) => respondOk(request) },
+      { name: "a baseline 404", answer: (request) => respondNotReady(request, "baseline") },
+    ].forEach(({ name, answer }) => {
+      it(`should neither label nor enrich an auction that started before ${name} arrived`, async function () {
+        const logWarnStub = sinon.stub(utils, "logWarn");
+        try {
+          const { bidsConfig, callback } = auction(pageConfig("late"));
+          startAuctionBeforeAnswer();
+          answer(server.requests[0]);
+          await flushPromises();
+
+          expect(groupOf(bidsConfig)).to.be.undefined;
+          expect(bidsConfig.ortb2Fragments.global, "should write nothing").to.deep.equal({});
+          expect(callback.calledOnce, "should still call back once").to.be.true;
+          expect(getAuctionStub.calledWith({ auctionId: bidsConfig.auctionId }), "should look up its own auction").to.be.true;
+          expect(logWarnStub.calledWithMatch("NeuwoRTDModule", sinon.match.any, sinon.match(/after the auction started/)), "should warn").to.be.true;
+        } finally {
+          logWarnStub.restore();
+        }
+      });
+    });
+
+    it("should keep a late answer for the next auction on the page", async function () {
+      const conf = pageConfig("late");
+      auction(conf);
+      startAuctionBeforeAnswer();
       respondOk(server.requests[0]);
-      auction(pageConfig("page-b"));
+      await flushPromises();
+      getAuctionStub.restore();
+      getAuctionStub = undefined;
+
+      const { bidsConfig } = auction(conf);
+      await flushPromises();
+
+      expect(server.requests.length, "should not ask again").to.equal(1);
+      expect(groupOf(bidsConfig)).to.equal("enriched");
+      expect(bidsConfig.ortb2Fragments.global).to.deep.equal(enrichedOrtb2());
+    });
+
+    it("should use the page of each auction", async function () {
+      const { bidsConfig: pageA } = auction(pageConfig("page-a"));
+      respondOk(server.requests[0]);
+      const { bidsConfig: pageB } = auction(pageConfig("page-b"));
       respondOk(server.requests[1], okBody("baseline"));
       await flushPromises();
-      expect(groupOf(), "page-b was requested last").to.equal("baseline");
 
-      auction(pageConfig("page-a"));
+      const { bidsConfig: pageAAgain } = auction(pageConfig("page-a"));
       await flushPromises();
 
       expect(server.requests.length, "page-a should be served from the kept answer").to.equal(2);
-      expect(groupOf(), "page-a was requested last").to.equal("enriched");
+      expect(groupOf(pageA)).to.equal("enriched");
+      expect(groupOf(pageB)).to.equal("baseline");
+      expect(groupOf(pageAAgain)).to.equal("enriched");
     });
 
-    it("should set the group from the request started in init", async function () {
-      neuwo.neuwoRtdModule.init(pageConfig("early"));
+    it("should label an auction served by the request started in init", async function () {
+      const conf = pageConfig("early");
+      neuwo.neuwoRtdModule.init(conf);
       respondOk(server.requests[0], okBody("baseline"));
       await flushPromises();
 
-      expect(groupOf()).to.equal("baseline");
+      const { bidsConfig } = auction(conf);
+      await flushPromises();
+
+      expect(server.requests.length, "should not ask again").to.equal(1);
+      expect(groupOf(bidsConfig)).to.equal("baseline");
+    });
+
+    it("should keep the groups of the latest 50 auctions", async function () {
+      const conf = pageConfig("many");
+      const { bidsConfig: first } = auction(conf);
+      respondOk(server.requests[0]);
+      await flushPromises();
+      const later = [];
+      for (let i = 0; i < 50; i++) {
+        later.push(auction(conf).bidsConfig);
+      }
+      await flushPromises();
+
+      expect(groupOf(first), "the oldest auction is dropped").to.be.undefined;
+      expect(groupOf(later[0])).to.equal("enriched");
+      expect(groupOf(later[49])).to.equal("enriched");
     });
 
     it("should never put the group where bidders can see it", async function () {
@@ -1249,6 +1335,17 @@ describe("neuwoRtdModule", function () {
         expect(await win.neuwoRtd.data).to.be.null;
       });
 
+      it("should send and store the page without its fragment, keeping its query", function () {
+        const win = snippetWindow(PAGE_URL + "?id=7#comments");
+
+        runPageSnippet(win);
+
+        expect(win.neuwoRtd.url).to.equal(PAGE_URL + "?id=7");
+        expect(win.fetch.firstCall.args[0]).to.equal(
+          SNIPPET_API_URL + "?token=token-a&url=" + encodeURIComponent(PAGE_URL + "?id=7")
+        );
+      });
+
       it("should use the top window's address when it can read it", function () {
         const win = snippetWindow("https://www.example.com/frame", { top: { location: { href: PAGE_URL } } });
 
@@ -1328,7 +1425,7 @@ describe("neuwoRtdModule", function () {
         expect(server.requests.length, "should not call the Neuwo API").to.equal(0);
         expect(bidsConfig.ortb2Fragments.global).to.deep.equal(enrichedOrtb2());
         expect(callback.calledOnce, "should continue the auction once").to.be.true;
-        expect(groupOf()).to.equal("enriched");
+        expect(groupOf(bidsConfig)).to.equal("enriched");
         expect(logWarnStub.called, "should not warn for the same page").to.be.false;
       });
 
@@ -1344,7 +1441,7 @@ describe("neuwoRtdModule", function () {
 
         expect(server.requests.length, "should not call the Neuwo API").to.equal(0);
         expect(bidsConfig.ortb2Fragments.global, "should merge nothing").to.deep.equal({});
-        expect(groupOf()).to.equal("baseline");
+        expect(groupOf(bidsConfig)).to.equal("baseline");
       });
 
       it("should not warn when only the query or the fragment differs", async function () {
@@ -1389,7 +1486,7 @@ describe("neuwoRtdModule", function () {
         expect(server.requests.length, "the auction should wait for the snippet").to.equal(0);
         expect(bidsConfig.ortb2Fragments.global, "should write nothing").to.deep.equal({});
         expect(callback.calledOnce, "should continue the auction once").to.be.true;
-        expect(groupOf()).to.equal("baseline");
+        expect(groupOf(bidsConfig)).to.equal("baseline");
       });
 
       [

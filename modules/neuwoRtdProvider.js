@@ -10,8 +10,8 @@
  * It sends the API token and the page URL to the Neuwo Edge API, which applies the publisher's settings from the
  * Neuwo portal, draws the enrichment share group and answers with ready-made OpenRTB 2 data. In the enriched group,
  * the module merges that data into the bid request's global ORTB2 fragments. It also sets the `neuwo_rtd_group`
- * ad server targeting key from the answer. When the Neuwo page snippet has already asked the Edge API, the module
- * adopts the snippet's answer from `window.neuwoRtd` instead of asking again.
+ * ad server targeting key from the answer that served the auction. When the Neuwo page snippet has already asked
+ * the Edge API, the module adopts the snippet's answer from `window.neuwoRtd` instead of asking again.
  *
  * @see {@link https://docs.prebid.org/dev-docs/add-rtd-submodule.html} for more information on development of Prebid.js RTD modules.
  * @see {@link https://docs.prebid.org/features/firstPartyData.html} for more information on Prebid.js First Party Data.
@@ -19,6 +19,7 @@
  */
 
 import { ajax } from "../src/ajax.js";
+import { auctionManager } from "../src/auctionManager.js";
 import { config } from "../src/config.js";
 import { submodule } from "../src/hook.js";
 import { detectReferer, getRefererInfo } from "../src/refererDetection.js";
@@ -26,6 +27,7 @@ import {
   deepAccess,
   deepClone,
   deepSetValue,
+  generateUUID,
   isArray,
   isPlainObject,
   isStr,
@@ -76,9 +78,9 @@ const URL_CLEANING_SETTINGS = [
 ];
 
 const MAX_CACHE_ENTRIES = 10;
+const MAX_SERVED_AUCTIONS = 50;
 let answerRequests = {};
-let groupByUrl = {};
-let lastApiUrl;
+const groupByAuction = new Map();
 
 /**
  * Clears the stored API requests and groups. Primarily used for testing.
@@ -86,8 +88,7 @@ let lastApiUrl;
  */
 export function clearCache() {
   answerRequests = {};
-  groupByUrl = {};
-  lastApiUrl = undefined;
+  groupByAuction.clear();
 }
 
 /**
@@ -134,12 +135,9 @@ function init(moduleConfig, userConsent) {
   });
   const referer = detectReferer(window)();
   const apiUrl = buildNeuwoApiUrl(params, () => referer);
-  if (apiUrl) {
-    lastApiUrl = apiUrl;
-    if (!answerRequests[apiUrl]) {
-      const snippetAnswer = pageSnippetAnswer(params.websiteToAnalyseUrl || referer.page);
-      storeRequest(apiUrl, snippetAnswer || callNeuwoApi(apiUrl), snippetAnswer ? "Neuwo page snippet" : "Neuwo API request");
-    }
+  if (apiUrl && !answerRequests[apiUrl]) {
+    const snippetAnswer = pageSnippetAnswer(params.websiteToAnalyseUrl || referer.page);
+    storeRequest(apiUrl, snippetAnswer || callNeuwoApi(apiUrl), snippetAnswer ? "Neuwo page snippet" : "Neuwo API request");
   }
   return true;
 }
@@ -149,6 +147,9 @@ function init(moduleConfig, userConsent) {
  * Waits on the stored request for the URL when there is one, and starts a request otherwise. With `enableCache` off,
  * only the request started by `init()` (its own or the page snippet's) is shared, and only with the first auction;
  * every other auction makes its own request, even when auctions overlap.
+ *
+ * Gives the auction an id when it has none, and keeps the group of an answer that arrives before the auction starts
+ * for `getTargetingData()`. An answer that arrives after the auction started neither enriches nor labels it.
  *
  * @param {Object} reqBidsConfigObj The bid request configuration object.
  * @param {function} callback The callback function to continue the auction.
@@ -179,9 +180,25 @@ export function getBidRequestData(
     return;
   }
 
+  const auctionId = reqBidsConfigObj.auctionId || generateUUID();
+  reqBidsConfigObj.auctionId = auctionId;
+
   requestAnswer(apiUrl, moduleConfig.params.enableCache)
     .then((answer) => {
-      if (answer?.group === ENRICHMENT_GROUPS.ENRICHED && answer.final) {
+      if (!answer) {
+        return;
+      }
+      if (auctionManager.index.getAuction({ auctionId })) {
+        logWarn(
+          MODULE_NAME,
+          "getBidRequestData():",
+          "The Neuwo API answered after the auction started, so the auction gets neither Neuwo data nor the group; consider a longer auctionDelay. Auction:",
+          auctionId
+        );
+        return;
+      }
+      storeGroup(auctionId, answer.group);
+      if (answer.group === ENRICHMENT_GROUPS.ENRICHED && answer.final) {
         mergeOrtb2(reqBidsConfigObj, answer.ortb2);
       }
     })
@@ -192,14 +209,17 @@ export function getBidRequestData(
 }
 
 /**
- * Returns the enrichment share group of the latest answer for the last requested page as ad server targeting.
+ * Returns the enrichment share group of the answer that served the auction as ad server targeting.
  *
  * @param {string[]} adUnitCodes The ad unit codes of the auction.
- * @returns {Object} `{ [code]: { neuwo_rtd_group: group } }`, or `{}` when there is no answer yet.
+ * @param {Object} moduleConfig The module configuration.
+ * @param {Object} userConsent The user consent object.
+ * @param {Object} auction The auction, as passed with the auction end event.
+ * @returns {Object} `{ [code]: { neuwo_rtd_group: group } }`, or `{}` when no answer served the auction.
  */
-export function getTargetingData(adUnitCodes) {
+export function getTargetingData(adUnitCodes, moduleConfig, userConsent, auction) {
   const targeting = {};
-  const group = groupByUrl[lastApiUrl];
+  const group = groupByAuction.get(auction?.auctionId);
   if (group) {
     adUnitCodes.forEach((code) => {
       targeting[code] = { [ENRICHMENT_GROUP_KEY]: group };
@@ -353,7 +373,7 @@ function parseJson(text) {
 }
 
 /**
- * Returns the stored request for an API URL, starting it when there is none, and sets the URL as the last requested.
+ * Returns the stored request for an API URL, starting it when there is none.
  * With `enableCache` off, the auction takes the request out of the store, so a final answer that `init()` started
  * serves the first auction only and every later auction asks again.
  *
@@ -362,12 +382,18 @@ function parseJson(text) {
  * @returns {Promise<Object|null>} The answer, or `null` when there is none.
  */
 function requestAnswer(apiUrl, enableCache = true) {
-  lastApiUrl = apiUrl;
   const request = answerRequests[apiUrl] || storeRequest(apiUrl, callNeuwoApi(apiUrl));
   if (!enableCache) {
     delete answerRequests[apiUrl];
   }
   return request;
+}
+
+function storeGroup(auctionId, group) {
+  groupByAuction.set(auctionId, group);
+  if (groupByAuction.size > MAX_SERVED_AUCTIONS) {
+    groupByAuction.delete(groupByAuction.keys().next().value);
+  }
 }
 
 function storeRequest(apiUrl, pendingAnswer, source = "Neuwo API request") {
@@ -382,9 +408,6 @@ function storeRequest(apiUrl, pendingAnswer, source = "Neuwo API request") {
       return null;
     })
     .then((answer) => {
-      if (answer) {
-        groupByUrl[apiUrl] = answer.group;
-      }
       if (!answer?.final && answerRequests[apiUrl] === request) {
         delete answerRequests[apiUrl];
       }

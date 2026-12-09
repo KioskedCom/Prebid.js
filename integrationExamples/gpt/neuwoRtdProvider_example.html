@@ -19,6 +19,7 @@
   var w = window, p = w.location.href;
   if (w.neuwoRtd) return;
   try { p = w.top.location.href; } catch (e) {}
+  p = p.split("#")[0];
   var o = { url: p, version: "4.0.0", data: null };
   try {
     var s = w.AbortSignal && AbortSignal.timeout ? { signal: AbortSignal.timeout(3000) } : {};
