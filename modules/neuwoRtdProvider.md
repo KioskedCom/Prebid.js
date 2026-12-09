@@ -57,7 +57,7 @@ Everything else is managed per token on the Neuwo portal's Bid Enrichment page, 
 
 The 3.x params `iabContentTaxonomyVersion`, `enableOrtb25Fields`, `iabTaxonomyFilters`, `stripAllQueryParams`, `stripQueryParamsForDomains`, `stripQueryParams`, `stripFragments` and `enrichmentShareSettings` have no effect any more. The module ignores them and logs a warning for each one left in the params.
 
-The module sends the page URL without its fragment, and the Neuwo server applies the portal's URL cleaning after receiving it. Publishers who need query strings to stay in the browser can set `websiteToAnalyseUrl` (for example the origin plus the path) and leave out the page snippet, which sends the full page URL.
+The module sends the page URL without its fragment, and the Neuwo server applies the portal's URL cleaning after receiving it. Publishers who need query strings to stay in the browser can set `websiteToAnalyseUrl` (for example the origin plus the path) and leave out the page snippet, which sends the page URL with its query string.
 
 **When the module calls the Neuwo API**
 
@@ -124,7 +124,7 @@ The API answers with a `group` (`enriched` or `baseline`) and, when the page is 
 
 ### The `neuwo_rtd_group` Key
 
-The module sets the ad server targeting key `neuwo_rtd_group` for every ad unit, with the group of the latest answer for the page: `enriched` or `baseline`. It sets nothing before the first answer, and a 404 sets the group it carried. It is set as ad server targeting, so `pbjs.setTargetingForGPTAsync()` applies it; wrappers that set GPT targeting themselves can read it with `pbjs.getAdserverTargetingForAdUnitCode()`. The group goes to the ad server only. It is not added to bid requests, so bidders cannot treat the two groups differently.
+The module sets the ad server targeting key `neuwo_rtd_group` on every ad unit of an auction, with the group of the answer that served that auction: `enriched` or `baseline`. A 404 that served the auction sets the group it carried. An auction gets no key when its call failed or when the answer arrived after the auction had started, for example because `auctionDelay` ran out, so it counts in neither group. Keep `waitForIt: true` and an `auctionDelay` that leaves time for the answer. The key is set as ad server targeting, so `pbjs.setTargetingForGPTAsync()` applies it; wrappers that set GPT targeting themselves can read it with `pbjs.getAdserverTargetingForAdUnitCode()`. The group goes to the ad server only. It is not added to bid requests, so bidders cannot treat the two groups differently.
 
 **GAM setup, before relying on it:**
 
@@ -148,6 +148,7 @@ Paste the snippet inline in the page `<head>`, before the Prebid.js script tag, 
   var w = window, p = w.location.href;
   if (w.neuwoRtd) return;
   try { p = w.top.location.href; } catch (e) {}
+  p = p.split("#")[0];
   var o = { url: p, version: "4.0.0", data: null };
   try {
     var s = w.AbortSignal && AbortSignal.timeout ? { signal: AbortSignal.timeout(3000) } : {};
@@ -162,11 +163,11 @@ Paste the snippet inline in the page `<head>`, before the Prebid.js script tag, 
 
 The snippet sets `window.neuwoRtd` once, unless it already exists, and the module reads it once, when it initialises and never writes it:
 
-| Field     | Type                                   | Meaning                                                                               |
-| :-------- | :------------------------------------- | :------------------------------------------------------------------------------------ |
-| `url`     | String                                 | The page the snippet analysed: the top page when readable, otherwise the frame        |
-| `version` | String                                 | The snippet version, `"4.0.0"`                                                        |
-| `data`    | A promise of the API answer, or `null` | The parsed answer body, or `null` when the call failed, timed out or was not possible |
+| Field     | Type                                   | Meaning                                                                                              |
+| :-------- | :------------------------------------- | :--------------------------------------------------------------------------------------------------- |
+| `url`     | String                                 | The page the snippet analysed, without its fragment: the top page when readable, otherwise the frame |
+| `version` | String                                 | The snippet version, `"4.0.0"`                                                                       |
+| `data`    | A promise of the API answer, or `null` | The parsed answer body, or `null` when the call failed, timed out or was not possible                |
 
 **How the module uses it:**
 
