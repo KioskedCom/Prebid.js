@@ -1,4 +1,5 @@
 [
+  "rtdModule",
   "appnexusBidAdapter",
   "criteoBidAdapter",
   "ixBidAdapter",
@@ -23,5 +24,7 @@
   "adfBidAdapter",
   "connectadBidAdapter",
   "teadsBidAdapter",
-  "tripleliftBidAdapter"
+  "tripleliftBidAdapter",
+  "vdoaiBidAdapter",
+  "eskimiBidAdapter"
 ]
